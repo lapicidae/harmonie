@@ -36,8 +36,9 @@ docker run -d --name harmonie --init --restart unless-stopped \
 
 That serves on port 8842 and scans immediately. The image bundles the Essentia
 models. Publish on `0.0.0.0:8842` instead to reach it from another machine, such
-as a Jellyfin host on the LAN. See [DOCKER.md](DOCKER.md) for compose and the CPU
-requirements.
+as a Jellyfin host on the LAN. For NVIDIA GPU acceleration, pass `--gpus all`
+with `ghcr.io/mxschll/harmonie:latest-gpu`. See [DOCKER.md](DOCKER.md) for
+compose, non-root user options, and CPU/GPU details.
 
 ### With pipx
 
