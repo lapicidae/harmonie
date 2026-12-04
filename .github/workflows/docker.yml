@@ -1,16 +1,30 @@
-name: docker
+# ==============================================================================
+# Publish Docker Image to GitHub Container Registry (GHCR)
+# ==============================================================================
+# Triggers:
+#   - Called by release.yml after a new release tag is created.
+#   - Automatically on push of Git tags matching 'v[0-9]*.[0-9]*.[0-9]*'.
+#   - Manually via workflow_dispatch with custom git reference and image variant.
+#
+# Default Behavior (workflow_dispatch with empty git_ref):
+#   - Defaults to checking out 'main' and pushes with the 'dev' / 'dev-gpu' tags.
+#
+# Tagging Scheme:
+#   - Latest Git Tag (e.g., v1.8.2):
+#       CPU -> 1.8.2, 1.8, 1, latest
+#       GPU -> 1.8.2-gpu, 1.8-gpu, 1-gpu, latest-gpu
+#   - Older Git Tag (e.g., v1.0.0):
+#       CPU -> 1.0.0, 1.0, 1
+#       GPU -> 1.0.0-gpu, 1.0-gpu, 1-gpu
+#   - Main Branch ('main'):
+#       CPU -> dev
+#       GPU -> dev-gpu
+#   - Any Other Branch (e.g., 'docker', 'feature-x'):
+#       CPU -> <branch_name> (e.g., docker)
+#       GPU -> <branch_name>-gpu (e.g., docker-gpu)
+# ==============================================================================
 
-# Publishes ghcr.io/mxschll/harmonie, so the compose file in DOCKER.md pulls a
-# working image instead of building one.
-#
-# release.yml calls this workflow after it creates a release: its tag push is
-# made with GITHUB_TOKEN, which does not trigger workflows, so a `push: tags:`
-# trigger alone would never fire for an automated release.
-#
-# Only linux/amd64 is built: essentia-tensorflow publishes no arm64 wheels.
-#
-# The package is private until its visibility is switched to public once, in
-# the repository's Packages settings.
+name: docker
 
 on:
   workflow_call:
@@ -20,66 +34,275 @@ on:
         required: true
         type: string
   push:
-    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
+    inputs:
+      git_ref:
+        description: 'Git Tag or Branch to checkout and build (e.g. v1.8.2, main, or docker)'
+        required: false
+        default: ''
+      variant:
+        description: 'Choose Docker image variant to build and push'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - cpu
+          - gpu
 
 concurrency:
-  group: docker-${{ inputs.version || github.ref }}
+  group: docker-${{ inputs.version || inputs.git_ref || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
+  prepare:
+    name: Resolve Build Metadata
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+    outputs:
+      ref: ${{ steps.args.outputs.ref }}
+      version: ${{ steps.args.outputs.version }}
+      vcs_ref: ${{ steps.args.outputs.vcs_ref }}
+      is_latest_tag: ${{ steps.args.outputs.is_latest_tag }}
+      build_date: ${{ steps.args.outputs.build_date }}
+      matrix: ${{ steps.args.outputs.matrix }}
+
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # setuptools-scm derives the package version from history.
           fetch-depth: 0
-          fetch-tags: true
-          ref: ${{ inputs.version && format('refs/tags/v{0}', inputs.version) || github.ref }}
-          # The default leaves a token in .git/config, which the build context
-          # would carry into the exported layer cache.
           persist-credentials: false
 
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+      - name: Resolve Build Arguments
+        id: args
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_GIT_REF: ${{ inputs.git_ref }}
+          INPUT_VARIANT: ${{ inputs.variant }}
+        run: |
+          set -euo pipefail
 
-      - name: Log in to ghcr.io
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
+          git fetch --tags origin
+          LATEST_TAG="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+          VARIANT="${INPUT_VARIANT:-both}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_call" && -n "${INPUT_VERSION}" ]]; then
+            RESOLVED_REF="v${INPUT_VERSION#v}"
+            VARIANT="both"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            RESOLVED_REF="${GITHUB_REF_NAME}"
+            VARIANT="both"
+          elif [[ -n "${INPUT_GIT_REF}" ]]; then
+            if git rev-parse --verify --quiet "refs/tags/${INPUT_GIT_REF}" >/dev/null; then
+              RESOLVED_REF="${INPUT_GIT_REF}"
+            elif git rev-parse --verify --quiet "refs/tags/v${INPUT_GIT_REF}" >/dev/null; then
+              RESOLVED_REF="v${INPUT_GIT_REF}"
+            else
+              RESOLVED_REF="${INPUT_GIT_REF}"
+            fi
+          else
+            RESOLVED_REF="main"
+          fi
+
+          if git rev-parse --verify --quiet "refs/tags/${RESOLVED_REF}^{commit}" >/dev/null; then
+            COMMIT_REF="refs/tags/${RESOLVED_REF}"
+            IS_TAG="true"
+          elif git rev-parse --verify --quiet "refs/remotes/origin/${RESOLVED_REF}^{commit}" >/dev/null; then
+            COMMIT_REF="refs/remotes/origin/${RESOLVED_REF}"
+            IS_TAG="false"
+          elif git rev-parse --verify --quiet "${RESOLVED_REF}^{commit}" >/dev/null; then
+            COMMIT_REF="${RESOLVED_REF}"
+            IS_TAG="false"
+          else
+            printf 'Error: Git reference %s not found.\n' "${RESOLVED_REF}" >&2
+            exit 1
+          fi
+
+          VCS_REF="$(git rev-parse "${COMMIT_REF}^{commit}")"
+
+          if [[ "${IS_TAG}" == "true" ]]; then
+            VERSION="${RESOLVED_REF#v}"
+          else
+            VERSION="$(git describe --tags --match 'v*' --always "${COMMIT_REF}")"
+            VERSION="${VERSION#v}"
+          fi
+
+          IS_LATEST_TAG="false"
+          if [[ -n "${LATEST_TAG}" && "${RESOLVED_REF#v}" == "${LATEST_TAG#v}" ]]; then
+            IS_LATEST_TAG="true"
+          fi
+
+          printf -v BUILD_DATE '%(%Y-%m-%dT%H:%M:%S%z)T'
+
+          case "${VARIANT}" in
+            cpu)
+              MATRIX='[{"variant":"cpu","suffix":""}]'
+              ;;
+            gpu)
+              MATRIX='[{"variant":"gpu","suffix":"-gpu"}]'
+              ;;
+            both)
+              MATRIX='[{"variant":"cpu","suffix":""},{"variant":"gpu","suffix":"-gpu"}]'
+              ;;
+            *)
+              printf 'Error: Invalid variant %s.\n' "${VARIANT}" >&2
+              exit 1
+              ;;
+          esac
+
+          {
+            printf 'ref=%s\n' "${RESOLVED_REF}"
+            printf 'version=%s\n' "${VERSION}"
+            printf 'vcs_ref=%s\n' "${VCS_REF}"
+            printf 'is_latest_tag=%s\n' "${IS_LATEST_TAG}"
+            printf 'build_date=%s\n' "${BUILD_DATE}"
+            printf 'matrix=%s\n' "${MATRIX}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build and Push (${{ matrix.variant }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare build source
+        shell: bash
+        env:
+          TARGET_REF: ${{ needs.prepare.outputs.ref }}
+          TARGET_SHA: ${{ needs.prepare.outputs.vcs_ref }}
+        run: |
+          set -euo pipefail
+
+          if git cat-file -e "${TARGET_SHA}:Dockerfile" 2>/dev/null; then
+            printf 'Checking out %s (%s)...\n' "${TARGET_REF}" "${TARGET_SHA}"
+            git checkout --force "${TARGET_SHA}"
+          else
+            printf 'Ref %s predates Dockerfile; overlaying source onto current build context...\n' "${TARGET_REF}"
+            rm -rf harmonie
+            git archive "${TARGET_SHA}" harmonie pyproject.toml README.md | tar -x
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Build Arguments & Tags
+        id: get_arg
+        shell: bash
+        env:
+          REF: ${{ needs.prepare.outputs.ref }}
+          IS_LATEST_TAG: ${{ needs.prepare.outputs.is_latest_tag }}
+          SUFFIX: ${{ matrix.suffix }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          BASE_DIGEST="$(docker buildx imagetools inspect "docker.io/library/python:3.12-slim" \
+            --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"' | tr -cd '[:alnum:]:' || true)"
+
+          IMAGE="ghcr.io/${REPOSITORY,,}"
+          TAGS=()
+
+          if [[ "${REF}" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            TAGS+=(
+              "${IMAGE}:${MAJOR}.${MINOR}.${PATCH}${SUFFIX}"
+              "${IMAGE}:${MAJOR}.${MINOR}${SUFFIX}"
+              "${IMAGE}:${MAJOR}${SUFFIX}"
+            )
+            if [[ "${IS_LATEST_TAG}" == "true" ]]; then
+              TAGS+=("${IMAGE}:latest${SUFFIX}")
+            fi
+          elif [[ "${REF}" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9A-Za-z.-]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            PRERELEASE="${BASH_REMATCH[4]}"
+            TAGS+=("${IMAGE}:${MAJOR}.${MINOR}.${PATCH}-${PRERELEASE}${SUFFIX}")
+          elif [[ "${REF}" == "main" ]]; then
+            TAGS+=("${IMAGE}:dev${SUFFIX}")
+          else
+            TAGS+=("${IMAGE}:${REF//\//-}${SUFFIX}")
+          fi
+
+          {
+            printf 'image=%s\n' "${IMAGE}"
+            printf 'base_digest=%s\n' "${BASE_DIGEST}"
+            printf 'tags<<EOF\n'
+            printf '%s\n' "${TAGS[@]}"
+            printf 'EOF\n'
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Info
+        shell: bash
+        run: |
+          printf '<<<<<<<<< BUILD ARGUMENTS >>>>>>>>>\n'
+          printf 'Variant:\t\t%s\n' '${{ matrix.variant }}'
+          printf 'Base Image:\t\tdocker.io/library/python:3.12-slim\n'
+          printf 'Base Image Digest:\t%s\n' '${{ steps.get_arg.outputs.base_digest }}'
+          printf 'Build Timestamp:\t%s\n' '${{ needs.prepare.outputs.build_date }}'
+          printf 'Harmonie Ref:\t\t%s\n' '${{ needs.prepare.outputs.ref }}'
+          printf 'Harmonie Version:\t%s\n' '${{ needs.prepare.outputs.version }}'
+          printf 'Harmonie Revision:\t%s\n' '${{ needs.prepare.outputs.vcs_ref }}'
+          printf 'Tags:\n%s\n' '${{ steps.get_arg.outputs.tags }}'
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tags
-        id: tags
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          if [ -n "$INPUT_VERSION" ]; then
-            version="$INPUT_VERSION"
-            echo "tags=$image:$version,$image:latest" >> "$GITHUB_OUTPUT"
-          elif [ "$GITHUB_REF_TYPE" = tag ]; then
-            version="${GITHUB_REF_NAME#v}"
-            echo "tags=$image:$version,$image:latest" >> "$GITHUB_OUTPUT"
-          else
-            version="$(git describe --tags --always | sed 's/^v//')"
-            echo "tags=$image:$version" >> "$GITHUB_OUTPUT"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       - name: Build and push
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
+          file: Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: |
+            type=gha,scope=${{ matrix.variant }}
+            type=registry,ref=${{ steps.get_arg.outputs.image }}:latest${{ matrix.suffix }}
+            type=registry,ref=${{ steps.get_arg.outputs.image }}:dev${{ matrix.suffix }}
+          cache-to: |
+            type=gha,mode=max,scope=${{ matrix.variant }}
+            type=inline
           build-args: |
-            SETUPTOOLS_SCM_PRETEND_VERSION=${{ steps.tags.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            VARIANT=${{ matrix.variant }}
+            BASE_IMAGE_DIGEST=${{ steps.get_arg.outputs.base_digest }}
+            BUILD_DATE=${{ needs.prepare.outputs.build_date }}
+            REPO_URL=${{ github.server_url }}/${{ github.repository }}
+            VCS_REF=${{ needs.prepare.outputs.vcs_ref }}
+            VERSION=${{ needs.prepare.outputs.version }}
+          annotations: |
+            index:org.opencontainers.image.authors=Maximilian Schöll <mxschll@users.noreply.github.com>
+            index:org.opencontainers.image.base.digest=${{ steps.get_arg.outputs.base_digest }}
+            index:org.opencontainers.image.base.name=docker.io/library/python:3.12-slim
+            index:org.opencontainers.image.created=${{ needs.prepare.outputs.build_date }}
+            index:org.opencontainers.image.description=Harmonie audio similarity service
+            index:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/main/DOCKER.md
+            index:org.opencontainers.image.revision=${{ needs.prepare.outputs.vcs_ref }}
+            index:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            index:org.opencontainers.image.title=harmonie
+            index:org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            index:org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          tags: ${{ steps.get_arg.outputs.tags }}
