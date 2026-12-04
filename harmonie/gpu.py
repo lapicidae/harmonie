@@ -1,9 +1,10 @@
 """CUDA device detection.
 
-The TensorFlow inside ``essentia-tensorflow`` has CUDA statically linked and its
-only external CUDA dependency is the driver library, ``libcuda.so.1``. So GPU
-support is a property of the host, not of the build: if the driver is loadable
-and reports a device, TensorFlow uses it for inference.
+The TensorFlow 2.5 runtime bundled in ``essentia-tensorflow`` dynamically loads
+CUDA 11 and cuDNN 8 libraries alongside the host driver ``libcuda.so.1``. This
+helper checks whether the host driver exposes at least one CUDA device;
+``workers._gpu_usable()`` verifies that TensorFlow can actually execute
+inference on it before enabling GPU workers.
 
 This asks the driver directly rather than looking for ``/dev/nvidia*``, which
 exists in cases where the runtime still cannot use it.
